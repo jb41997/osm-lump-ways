@@ -1227,6 +1227,8 @@ fn main() -> Result<()> {
         let tag_group_info = tag_group_data_opt.as_ref().unwrap();
         do_waterway_grouped(
             waterway_grouped_file,
+            &args.input_filename,
+            &args.grouped_waterways_end_membership,
             &g,
             &progress_bars,
             &style,
@@ -1908,6 +1910,8 @@ fn collect_all_wayids(
 #[allow(clippy::too_many_arguments)]
 fn do_waterway_grouped(
     output_filename: &Path,
+    input_filename: &Path,
+    grouped_waterways_end_membership_filters: &[tagfilter::TagFilter],
     g: &graph::DirectedGraph<VertexProperty, EdgeProperty>,
     progress_bars: &MultiProgress,
     style: &ProgressStyle,
@@ -1943,6 +1947,182 @@ fn do_waterway_grouped(
             "upstream_m": round(&(g.edge_property_unchecked(*seg).upstream_m+extra), 1),
         })
     };
+
+    let mut grouped_waterways_end_membership_filters: SmallVec<[tagfilter::TagFilter; 3]> =
+        grouped_waterways_end_membership_filters.iter().cloned().collect();
+    grouped_waterways_end_membership_filters.sort_by_key(std::string::ToString::to_string);
+
+    let group_sink_nids = tag_group_info
+        .iter()
+        .map(|tg| {
+            tg.end_segments
+                .iter()
+                .map(|(_from_nid, to_nid)| *to_nid)
+                .collect::<Vec<i64>>()
+        })
+        .collect::<Vec<Vec<i64>>>();
+
+    let group_member_nids = tag_group_info
+        .iter()
+        .enumerate()
+        .map(|(taggroupid, tg)| {
+            let taggroupid = taggroupid as u64;
+            let mut member_nids = Vec::<i64>::new();
+
+            let mut lines: Vec<Vec<(i64, i64)>> = vec![];
+            let mut incoming_store: SmallVec<[(i64, i64); 2]> = smallvec![];
+            let mut end_segments_to_build_from: SmallVec<[(i64, i64); 5]> = smallvec![];
+            end_segments_to_build_from.extend(tg.end_segments.iter().copied());
+
+            while let Some(seg) = end_segments_to_build_from.pop() {
+                let mut line = Vec::new();
+                let mut seg = seg;
+                loop {
+                    if lines
+                        .par_iter()
+                        .any(|line| line.par_iter().any(|&other_seg| seg == other_seg))
+                    {
+                        break;
+                    }
+                    line.push(seg);
+                    member_nids.push(seg.0);
+                    member_nids.push(seg.1);
+
+                    incoming_store.truncate(0);
+                    incoming_store.extend(g.in_edges(seg.0).filter(|seg2| {
+                        g.edge_property_unchecked(*seg2).taggroupid == taggroupid
+                    }));
+                    if incoming_store.is_empty() {
+                        break;
+                    }
+                    if incoming_store.len() > 1 {
+                        end_segments_to_build_from.extend(incoming_store.drain(1..));
+                    }
+                    seg = incoming_store.pop().unwrap();
+                }
+                if !line.is_empty() {
+                    line.reverse();
+                    lines.push(line);
+                }
+            }
+
+            sort_dedup!(member_nids);
+            member_nids
+        })
+        .collect::<Vec<Vec<i64>>>();
+
+    let mut group_end_memberships: Vec<SmallVec<[bool; 2]>> =
+        vec![smallvec::smallvec![false; grouped_waterways_end_membership_filters.len()]; tag_group_info.len()];
+
+    let mut group_member_memberships: Vec<SmallVec<[bool; 2]>> =
+        vec![smallvec::smallvec![false; grouped_waterways_end_membership_filters.len()]; tag_group_info.len()];
+
+    if !grouped_waterways_end_membership_filters.is_empty() {
+        info!(
+            "Adding grouped waterway membership attributes: {}",
+            grouped_waterways_end_membership_filters
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+
+        let mut all_group_member_nids = group_member_nids
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<i64>>();
+        all_group_member_nids.par_sort_unstable();
+        all_group_member_nids.dedup();
+
+        let sink_nid_to_group_idxs = group_sink_nids
+            .iter()
+            .enumerate()
+            .flat_map(|(group_idx, nids)| nids.iter().map(move |nid| (*nid, group_idx)))
+            .fold(HashMap::<i64, Vec<usize>>::new(), |mut acc, (nid, group_idx)| {
+                acc.entry(nid).or_default().push(group_idx);
+                acc
+            });
+
+        let member_nid_to_group_idxs = group_member_nids
+            .iter()
+            .enumerate()
+            .flat_map(|(group_idx, nids)| nids.iter().map(move |nid| (*nid, group_idx)))
+            .fold(HashMap::<i64, Vec<usize>>::new(), |mut acc, (nid, group_idx)| {
+                acc.entry(nid).or_default().push(group_idx);
+                acc
+            });
+
+        let group_end_memberships_locked = Arc::new(std::sync::RwLock::new(group_end_memberships));
+        let group_member_memberships_locked =
+            Arc::new(std::sync::RwLock::new(group_member_memberships));
+
+        let reader = read_progress::BufReaderWithSize::from_path(input_filename)?;
+        let mut reader = osmio::stringpbf::PBFReader::new(reader);
+        reader
+            .ways()
+            .par_bridge()
+            .map(|w| {
+                let has_group_member_tags =
+                    tagfilter::obj_pass_filters(&w, &grouped_waterways_end_membership_filters, None);
+                (w, has_group_member_tags)
+            })
+            .filter(|(_w, has_group_member_tags)| *has_group_member_tags)
+            .filter(|(w, _has_group_member_tags)| {
+                w.nodes()
+                    .iter()
+                    .any(|nid| all_group_member_nids.binary_search(nid).is_ok())
+            })
+            .for_each_with(
+                (
+                    group_end_memberships_locked.clone(),
+                    group_member_memberships_locked.clone(),
+                ),
+                |(group_end_memberships_locked, group_member_memberships_locked),
+                 (w, _has_group_member_tags)| {
+                    let filter_results = grouped_waterways_end_membership_filters
+                        .iter()
+                        .map(|f| f.filter(&w))
+                        .collect::<SmallVec<[bool; 2]>>();
+
+                    for nid in w.nodes() {
+                        if let Some(group_idxs) = sink_nid_to_group_idxs.get(nid) {
+                            let mut memberships = group_end_memberships_locked.write().unwrap();
+                            for group_idx in group_idxs {
+                                let group_memberships = memberships.get_mut(*group_idx).unwrap();
+                                for (new, old) in
+                                    filter_results.iter().zip(group_memberships.iter_mut())
+                                {
+                                    *old |= new;
+                                }
+                            }
+                        }
+
+                        if let Some(group_idxs) = member_nid_to_group_idxs.get(nid) {
+                            let mut memberships = group_member_memberships_locked.write().unwrap();
+                            for group_idx in group_idxs {
+                                let group_memberships = memberships.get_mut(*group_idx).unwrap();
+                                for (new, old) in
+                                    filter_results.iter().zip(group_memberships.iter_mut())
+                                {
+                                    *old |= new;
+                                }
+                            }
+                        }
+                    }
+                },
+            );
+
+        group_end_memberships = Arc::try_unwrap(group_end_memberships_locked)
+            .unwrap()
+            .into_inner()
+            .unwrap();
+
+        group_member_memberships = Arc::try_unwrap(group_member_memberships_locked)
+            .unwrap()
+            .into_inner()
+            .unwrap();
+    }
 
     // Here is the big iterator to generate all the GeoJSON Feature's for this file
     let taggroups_with_geom = tag_group_info.iter()
@@ -2027,6 +2207,35 @@ fn do_waterway_grouped(
             props["tag_group_value"] = tg.tagid.map(|tagid| tag_group_value[tagid as usize].as_str()).into();
             props["internal_groupid"] = taggroupid.into();
             props["min_nid"] = tg.min_nid.into();
+
+            let group_idx = taggroupid as usize;
+            props["group_sink_nids"] = group_sink_nids[group_idx].clone().into();
+
+            if !grouped_waterways_end_membership_filters.is_empty() {
+                for (filter, res) in grouped_waterways_end_membership_filters
+                    .iter()
+                    .zip(group_end_memberships[group_idx].iter())
+                {
+                    props[format!("group_sink_is_in:{filter}")] = (*res).into();
+                }
+                props["group_sink_is_in_count"] = group_end_memberships[group_idx]
+                    .iter()
+                    .filter(|m| **m)
+                    .count()
+                    .into();
+
+                for (filter, res) in grouped_waterways_end_membership_filters
+                    .iter()
+                    .zip(group_member_memberships[group_idx].iter())
+                {
+                    props[format!("group_member_is_in:{filter}")] = (*res).into();
+                }
+                props["group_member_is_in_count"] = group_member_memberships[group_idx]
+                    .iter()
+                    .filter(|m| **m)
+                    .count()
+                    .into();
+            }
 
             // There's probably other things to do, like the p90
             // Get all the edges of this line

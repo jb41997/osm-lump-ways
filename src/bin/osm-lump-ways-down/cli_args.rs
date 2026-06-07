@@ -311,6 +311,14 @@ pub struct Args {
     #[arg(long, value_name = "FILENAME")]
     pub grouped_waterways: Option<PathBuf>,
 
+    /// For each grouped waterway, add booleans indicating whether its downstream
+    /// group-end nodes are members of ways matching this tag filter.
+    ///
+    /// Syntax is the tag filter. For example:
+    /// --grouped-waterways-end-membership natural=coastline
+    #[arg(long, value_name = "TAGFILTER", requires = "grouped_waterways")]
+    pub grouped_waterways_end_membership: Vec<tagfilter::TagFilter>,
+
     /// If a way is in a relation, which matches the tag filters, then apply that relation tags to
     /// this way
     #[arg(long, default_value = "false")]

@@ -1949,7 +1949,10 @@ fn do_waterway_grouped(
     };
 
     let mut grouped_waterways_end_membership_filters: SmallVec<[tagfilter::TagFilter; 3]> =
-        grouped_waterways_end_membership_filters.iter().cloned().collect();
+        grouped_waterways_end_membership_filters
+            .iter()
+            .cloned()
+            .collect();
     grouped_waterways_end_membership_filters.sort_by_key(std::string::ToString::to_string);
 
     let group_sink_nids = tag_group_info
@@ -1962,60 +1965,65 @@ fn do_waterway_grouped(
         })
         .collect::<Vec<Vec<i64>>>();
 
-    let group_member_nids = tag_group_info
-        .iter()
-        .enumerate()
-        .map(|(taggroupid, tg)| {
-            let taggroupid = taggroupid as u64;
-            let mut member_nids = Vec::<i64>::new();
+    let group_member_nids =
+        tag_group_info
+            .iter()
+            .enumerate()
+            .map(|(taggroupid, tg)| {
+                let taggroupid = taggroupid as u64;
+                let mut member_nids = Vec::<i64>::new();
 
-            let mut lines: Vec<Vec<(i64, i64)>> = vec![];
-            let mut incoming_store: SmallVec<[(i64, i64); 2]> = smallvec![];
-            let mut end_segments_to_build_from: SmallVec<[(i64, i64); 5]> = smallvec![];
-            end_segments_to_build_from.extend(tg.end_segments.iter().copied());
+                let mut lines: Vec<Vec<(i64, i64)>> = vec![];
+                let mut incoming_store: SmallVec<[(i64, i64); 2]> = smallvec![];
+                let mut end_segments_to_build_from: SmallVec<[(i64, i64); 5]> = smallvec![];
+                end_segments_to_build_from.extend(tg.end_segments.iter().copied());
 
-            while let Some(seg) = end_segments_to_build_from.pop() {
-                let mut line = Vec::new();
-                let mut seg = seg;
-                loop {
-                    if lines
-                        .par_iter()
-                        .any(|line| line.par_iter().any(|&other_seg| seg == other_seg))
-                    {
-                        break;
-                    }
-                    line.push(seg);
-                    member_nids.push(seg.0);
-                    member_nids.push(seg.1);
+                while let Some(seg) = end_segments_to_build_from.pop() {
+                    let mut line = Vec::new();
+                    let mut seg = seg;
+                    loop {
+                        if lines
+                            .par_iter()
+                            .any(|line| line.par_iter().any(|&other_seg| seg == other_seg))
+                        {
+                            break;
+                        }
+                        line.push(seg);
+                        member_nids.push(seg.0);
+                        member_nids.push(seg.1);
 
-                    incoming_store.truncate(0);
-                    incoming_store.extend(g.in_edges(seg.0).filter(|seg2| {
-                        g.edge_property_unchecked(*seg2).taggroupid == taggroupid
-                    }));
-                    if incoming_store.is_empty() {
-                        break;
+                        incoming_store.truncate(0);
+                        incoming_store.extend(g.in_edges(seg.0).filter(|seg2| {
+                            g.edge_property_unchecked(*seg2).taggroupid == taggroupid
+                        }));
+                        if incoming_store.is_empty() {
+                            break;
+                        }
+                        if incoming_store.len() > 1 {
+                            end_segments_to_build_from.extend(incoming_store.drain(1..));
+                        }
+                        seg = incoming_store.pop().unwrap();
                     }
-                    if incoming_store.len() > 1 {
-                        end_segments_to_build_from.extend(incoming_store.drain(1..));
+                    if !line.is_empty() {
+                        line.reverse();
+                        lines.push(line);
                     }
-                    seg = incoming_store.pop().unwrap();
                 }
-                if !line.is_empty() {
-                    line.reverse();
-                    lines.push(line);
-                }
-            }
 
-            sort_dedup!(member_nids);
-            member_nids
-        })
-        .collect::<Vec<Vec<i64>>>();
+                sort_dedup!(member_nids);
+                member_nids
+            })
+            .collect::<Vec<Vec<i64>>>();
 
-    let mut group_end_memberships: Vec<SmallVec<[bool; 2]>> =
-        vec![smallvec::smallvec![false; grouped_waterways_end_membership_filters.len()]; tag_group_info.len()];
+    let mut group_end_memberships: Vec<SmallVec<[bool; 2]>> = vec![
+        smallvec::smallvec![false; grouped_waterways_end_membership_filters.len()];
+        tag_group_info.len()
+    ];
 
-    let mut group_member_memberships: Vec<SmallVec<[bool; 2]>> =
-        vec![smallvec::smallvec![false; grouped_waterways_end_membership_filters.len()]; tag_group_info.len()];
+    let mut group_member_memberships: Vec<SmallVec<[bool; 2]>> = vec![
+        smallvec::smallvec![false; grouped_waterways_end_membership_filters.len()];
+        tag_group_info.len()
+    ];
 
     if !grouped_waterways_end_membership_filters.is_empty() {
         info!(
@@ -2039,19 +2047,25 @@ fn do_waterway_grouped(
             .iter()
             .enumerate()
             .flat_map(|(group_idx, nids)| nids.iter().map(move |nid| (*nid, group_idx)))
-            .fold(HashMap::<i64, Vec<usize>>::new(), |mut acc, (nid, group_idx)| {
-                acc.entry(nid).or_default().push(group_idx);
-                acc
-            });
+            .fold(
+                HashMap::<i64, Vec<usize>>::new(),
+                |mut acc, (nid, group_idx)| {
+                    acc.entry(nid).or_default().push(group_idx);
+                    acc
+                },
+            );
 
         let member_nid_to_group_idxs = group_member_nids
             .iter()
             .enumerate()
             .flat_map(|(group_idx, nids)| nids.iter().map(move |nid| (*nid, group_idx)))
-            .fold(HashMap::<i64, Vec<usize>>::new(), |mut acc, (nid, group_idx)| {
-                acc.entry(nid).or_default().push(group_idx);
-                acc
-            });
+            .fold(
+                HashMap::<i64, Vec<usize>>::new(),
+                |mut acc, (nid, group_idx)| {
+                    acc.entry(nid).or_default().push(group_idx);
+                    acc
+                },
+            );
 
         let group_end_memberships_locked = Arc::new(std::sync::RwLock::new(group_end_memberships));
         let group_member_memberships_locked =
@@ -2063,8 +2077,11 @@ fn do_waterway_grouped(
             .ways()
             .par_bridge()
             .map(|w| {
-                let has_group_member_tags =
-                    tagfilter::obj_pass_filters(&w, &grouped_waterways_end_membership_filters, None);
+                let has_group_member_tags = tagfilter::obj_pass_filters(
+                    &w,
+                    &grouped_waterways_end_membership_filters,
+                    None,
+                );
                 (w, has_group_member_tags)
             })
             .filter(|(_w, has_group_member_tags)| *has_group_member_tags)
